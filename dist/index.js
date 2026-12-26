@@ -149,33 +149,26 @@ let currentView = 'translation';
 
 const apiKeyManager = {
     keys: [],
-    
-    // بارگذاری اولیه کلیدها از ورودی
+    source: '',
+
+    // Reload only when the text in the box changes (also catches a swapped key)
     refreshKeys() {
-        const rawKeys = dom.apiKeyInput.value.split('\n').map(k => k.trim()).filter(Boolean);
-        // اگر کلیدهای فعلی خالی هستند یا تعداد تغییر کرده، لیست را آپدیت کن
-        // اما اگر کلید داریم، سعی میکنیم ترتیب فعلی (چرخش شده) را حفظ کنیم مگر اینکه کاربر کلیدها را عوض کرده باشد
-        if (this.keys.length === 0 || rawKeys.length !== this.keys.length) {
-            this.keys = rawKeys;
+        const raw = dom.apiKeyInput.value.split('\n').map(k => k.trim()).filter(Boolean);
+        const source = raw.join('\n');
+        if (source !== this.source) {
+            this.source = source;
+            this.keys = [...new Set(raw)];
         }
     },
 
-    // گرفتن کلید اول صف (بدون چرخش)
     getCurrentKey() {
-        if (this.keys.length === 0) this.refreshKeys();
-        if (this.keys.length === 0) return null;
-        return this.keys[0];
+        return this.keys[0] || null;
     },
 
-    // چرخش کلید: اولی را برمی‌دارد و می‌گذارد آخر صف
     rotateKey() {
-        if (this.keys.length > 1) {
-            const usedKey = this.keys.shift();
-            this.keys.push(usedKey);
-        }
+        if (this.keys.length > 1) this.keys.push(this.keys.shift());
     },
 
-    // حذف کلید نامعتبر
     invalidateKey(key) {
         const index = this.keys.indexOf(key);
         if (index > -1) {
@@ -337,75 +330,58 @@ function log(message, type = 'info') {
 }
 async function apiCallWithRetry(buildRequest, signal) {
     apiKeyManager.refreshKeys();
-    
-    // تعداد تلاش‌ها: مثلا اگر ۱۰ تا کلید داریم، تا ۲۰ بار تلاش میکنیم که اگر چندتا پشت هم لیمیت بودن رد بشه
-    let maxAttempts = Math.max(apiKeyManager.keys.length * 2, 5); 
-    let attempts = 0;
-    let lastError = null;
+    const maxAttempts = Math.max(apiKeyManager.keys.length * 2, 5);
+    let lastError = 'Unknown';
 
-    while (attempts < maxAttempts) {
-        // همیشه کلید اول صف را برمی‌داریم
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const key = apiKeyManager.getCurrentKey();
-        
-        if (!key) throw new Error("An API Key is required.");
+        if (!key) throw new Error(`No usable API key. Last error: ${lastError}`);
+        const tail = key.slice(-4);
+        const { url, payload } = buildRequest(key);
 
+        let response;
         try {
-            const { url, payload } = buildRequest(key);
-            const response = await fetch(url, {
+            response = await fetch(url, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
                 signal
             });
-
-            // مدیریت خطای 429 (Quota Limit)
-            if (response.status === 429) {
-                log(`Key ending in ...${key.slice(-4)} hit Rate Limit (429). Rotating to end of queue...`, 'warn');
-                // کلید را می‌فرستیم ته صف
-                apiKeyManager.rotateKey();
-                attempts++;
-                // «continue» باعث میشه بلافاصله بره اول حلقه و با کلید جدید (که الان اومده اول صف) ریکوئست بزنه
-                continue; 
-            }
-
-            const responseBody = await response.json();
-
-            if (!response.ok) {
-                const errorDetails = responseBody?.error || { message: 'Unknown API error' };
-                
-                // اگر کلید کلاً نامعتبر بود (نه لیمیت)، حذفش میکنیم
-                if (errorDetails.message.includes("API key not valid") || errorDetails.message.includes("key expired")) {
-                    apiKeyManager.invalidateKey(key);
-                    attempts++;
-                    continue; // تلاش مجدد با کلید بعدی
-                }
-
-                throw new Error(`API Error: ${errorDetails.message}`);
-            }
-
-            // *** موفقیت آمیز بود ***
-            // کلید را می‌چرخانیم تا برای چانک بعدی (در فراخوانی بعدی تابع) از کلید بعدی استفاده شود
-            // این باعث توزیع بار (Round Robin) در حالت عادی می‌شود
-            apiKeyManager.rotateKey();
-            
-            return responseBody;
-
         } catch (error) {
-            lastError = error;
-            
-            if (error.name === 'AbortError') {
-                throw new Error('Translation was cancelled by the user.');
-            }
-
-            // اگر خطای شبکه بود (نه خطای API)، شاید بخواهید باز هم تلاش کنید یا ارور دهید
-            // در اینجا فرض بر این است که اگر fetch فیل شد (مثلا اینترنت قطع شد) ارور بدهیم
-            if (!error.message.includes("API key")) { 
-                 throw error;
-            }
+            if (error.name === 'AbortError') throw new Error('Translation was cancelled by the user.');
+            throw error;
         }
+
+        const body = await response.json().catch(() => ({}));
+        if (response.ok) {
+            apiKeyManager.rotateKey();
+            return body;
+        }
+
+        const message = body?.error?.message || response.statusText;
+        lastError = `${response.status} ${message}`;
+
+        // Dead key: remove it
+        if (/API key not valid|API key expired|reported as leaked/i.test(message)) {
+            apiKeyManager.invalidateKey(key);
+            continue;
+        }
+
+        // Denied, rate limited or server busy: move to the next key
+        if ([401, 403, 429, 500, 503].includes(response.status)) {
+            log(`Key ...${tail} got ${response.status}. Trying the next one.`, 'warn');
+            apiKeyManager.rotateKey();
+            // Every key has had a turn: pause before the next round
+            if (attempt % apiKeyManager.keys.length === 0) {
+                await new Promise(resolve => setTimeout(resolve, 5000));
+            }
+            continue;
+        }
+
+        throw new Error(`API Error: ${message}`);
     }
 
-    throw new Error(`Failed to complete request after multiple attempts. Last error: ${lastError?.message || 'Unknown'}`);
+    throw new Error(`All attempts failed. Last error: ${lastError}`);
 }
 async function callGoogleAI(prompt, model, useProxy, customProxyUrl, signal, temperature = 0.7) {
     log(`Calling Google AI model: ${model}...`);
@@ -1647,7 +1623,8 @@ async function videoGen_handleGeneration() {
         contents: [{ "role": "user", "parts": [videoPart, { "text": promptText }] }],
         generationConfig: { "responseMimeType": "application/json", "responseSchema": responseSchema }
     };
-    let key = apiKeyManager.getNextKey();
+    const key = apiKeyManager.getCurrentKey();
+    apiKeyManager.rotateKey();
     if (!key) {
         videoGen_showStatus("API Key not found.", 'error');
         videoGen_toggleLoading(false);
